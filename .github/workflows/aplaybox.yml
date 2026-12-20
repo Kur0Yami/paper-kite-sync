@@ -1,0 +1,355 @@
+name: Aplaybox
+
+on:
+  workflow_dispatch:
+    inputs:
+      url:
+        description: Link file model (ZIP/RAR/7Z/PMX/FBX) atau folder Google Drive (otomatis di-zip). Boleh link Google Drive, MediaFire, dll.
+        required: true
+        type: string
+      filename:
+        description: Nama tujuan tanpa ekstensi (KOSONGKAN agar nama dan ekstensi dideteksi otomatis)
+        required: false
+        default: ''
+        type: string
+      referer:
+        description: Referer opsional kalau situs menolak unduhan langsung (otomatis untuk aplaybox)
+        required: false
+        default: ''
+        type: string
+      folder:
+        description: Folder tujuan di repo (default models)
+        required: false
+        default: 'models'
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Pasang gdown
+        run: pip install -q gdown
+
+      - name: Unduh, deteksi, dan periksa
+        env:
+          MODEL_URL: ${{ inputs.url }}
+          NAME_INPUT: ${{ inputs.filename }}
+          MODEL_REFERER: ${{ inputs.referer }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p /tmp/dl
+          OUT="/tmp/dl/download.tmp"
+          PAGE="/tmp/dl/page.html"
+          JAR="/tmp/dl/cookies.txt"
+          HDR="/tmp/dl/headers.txt"
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+          : > "$JAR"
+          : > "$HDR"
+
+          is_html() {
+            head -c 2000 "$1" | grep -aqi '<html\|<!doctype html' || return 1
+          }
+
+          # ---------- Deteksi jenis file dari isi (magic bytes) ----------
+          detect_type() {
+            local f="$1" hex
+            hex=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
+            if [ "$hex" = "504b0304" ]; then echo zip; return; fi
+            if [ "$hex" = "52617221" ]; then echo rar; return; fi
+            if [ "$(head -c 6 "$f" | od -An -tx1 | tr -d ' \n')" = "377abcaf271c" ]; then echo 7z; return; fi
+            if head -c 4 "$f" | grep -aq '^PMX '; then echo pmx; return; fi
+            if head -c 20 "$f" | grep -aq '^Kaydara FBX Binary'; then echo fbx; return; fi
+            if head -c 6 "$f" | grep -aq '^; FBX'; then echo fbx; return; fi
+            echo unknown
+          }
+
+          # ---------- Ambil ID file dari semua format link Google Drive ----------
+          gdrive_id() {
+            local u="$1" id=""
+            id=$(printf '%s' "$u" | sed -nE 's#.*/file/d/([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+            if [ -z "$id" ]; then
+              id=$(printf '%s' "$u" | sed -nE 's#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+            fi
+            printf '%s' "$id"
+          }
+
+          # ---------- Ambil ID folder dari link folder Google Drive ----------
+          gdrive_folder_id() {
+            printf '%s' "$1" | sed -nE 's#.*/folders/([A-Za-z0-9_-]+).*#\1#p' | head -n1
+          }
+
+          # ---------- Unduh dari Google Drive dengan cookie sesi ----------
+          gdrive_download() {
+            local id="$1" code action uuid confirm
+            local -a extra
+
+            code=$(curl -L -sS -A "$UA" -c "$JAR" -b "$JAR" -D "$HDR" -o "$OUT" -w "%{http_code}" \
+              "https://drive.usercontent.google.com/download?id=${id}&export=download&confirm=t" || true)
+            echo "Drive percobaan 1: HTTP $code" >&2
+
+            if is_html "$OUT"; then
+              mv "$OUT" "$PAGE"
+              if grep -qi 'accounts.google.com/ServiceLogin\|Sign in' "$PAGE" && ! grep -qi 'download-form\|name="uuid"' "$PAGE"; then
+                echo "::error::File Drive tidak publik. Ubah akses jadi 'Siapa saja yang memiliki link'." >&2
+                echo "000"; return 0
+              fi
+              if grep -qi 'quota\|too many users\|Too many' "$PAGE" && ! grep -qi 'name="uuid"\|download-form' "$PAGE"; then
+                echo "::error::Kuota unduh file Drive habis sementara. Coba lagi nanti atau salin file ke Drive sendiri." >&2
+                echo "000"; return 0
+              fi
+
+              action=$(grep -oE 'action="[^"]+"' "$PAGE" | head -n1 | sed -E 's/^action="//; s/"$//; s/&amp;/\&/g' || true)
+              uuid=$(grep -oE 'name="uuid" value="[^"]+"' "$PAGE" | head -n1 | sed -E 's/.*value="//; s/"$//' || true)
+              confirm=$(grep -oE 'name="confirm" value="[^"]+"' "$PAGE" | head -n1 | sed -E 's/.*value="//; s/"$//' || true)
+              [ -z "${confirm:-}" ] && confirm="t"
+              [ -z "${action:-}" ] && action="https://drive.usercontent.google.com/download"
+
+              extra=()
+              if [ -n "${uuid:-}" ]; then extra+=(--data-urlencode "uuid=$uuid"); fi
+
+              echo "Token konfirmasi: confirm=$confirm, uuid=${uuid:-kosong}. Ulangi unduhan." >&2
+              code=$(curl -L -sS -A "$UA" -c "$JAR" -b "$JAR" -G \
+                --data-urlencode "id=$id" \
+                --data-urlencode "export=download" \
+                --data-urlencode "confirm=$confirm" \
+                "${extra[@]}" \
+                -D "$HDR" -o "$OUT" -w "%{http_code}" "$action" || true)
+              echo "Drive percobaan 2: HTTP $code" >&2
+            fi
+            echo "$code"
+          }
+
+          # ---------- Unduh folder Drive lalu jadikan ZIP di $OUT ----------
+          gdrive_folder_download() {
+            local fid="$1" dir="/tmp/dl/folder" n
+            rm -rf "$dir"; mkdir -p "$dir"
+            if ! gdown --folder "https://drive.google.com/drive/folders/${fid}" \
+                 -O "$dir" >&2; then
+              echo "::error::Gagal unduh folder Drive. Cek log gdown di atas; pastikan akses 'Siapa saja yang memiliki link'." >&2
+              echo "000"; return 0
+            fi
+            n=$(find "$dir" -type f | wc -l)
+            echo "Folder Drive: $n file terunduh" >&2
+            if [ "$n" -eq 0 ]; then
+              echo "::error::Folder kosong atau tidak bisa dibaca." >&2
+              echo "000"; return 0
+            fi
+            if [ "$n" -ge 50 ]; then
+              echo "::warning::Ada $n file. Versi gdown tertentu membatasi 50 file per folder, cek apakah semua file ikut." >&2
+            fi
+            (cd "$dir" && zip -r -q /tmp/dl/folder.zip .) >&2
+            mv /tmp/dl/folder.zip "$OUT"
+            : > "$HDR"
+            echo "200"
+          }
+
+          # ---------- Pilih cara unduh (langsung di awal agar token singkat tidak kedaluwarsa) ----------
+          if [[ "$MODEL_URL" == *drive.google.com* || "$MODEL_URL" == *drive.usercontent.google.com* || "$MODEL_URL" == *docs.google.com* ]]; then
+            if [[ "$MODEL_URL" == */folders/* ]]; then
+              FOLDER_ID=$(gdrive_folder_id "$MODEL_URL")
+              if [ -z "$FOLDER_ID" ]; then
+                echo "::error::Tidak bisa mengambil ID folder dari link Google Drive."; exit 1
+              fi
+              echo "Folder Google Drive, ID: $FOLDER_ID"
+              code=$(gdrive_folder_download "$FOLDER_ID")
+            else
+              FID=$(gdrive_id "$MODEL_URL")
+              if [ -z "$FID" ]; then
+                echo "::error::Tidak bisa mengambil ID file dari link Google Drive."; exit 1
+              fi
+              echo "Google Drive, ID file: $FID"
+              code=$(gdrive_download "$FID")
+            fi
+          else
+            REF="${MODEL_REFERER:-}"
+            if [ -z "$REF" ] && [[ "$MODEL_URL" == *aplaybox.com* ]]; then
+              REF="https://www.aplaybox.com/"
+            fi
+            refargs=()
+            if [ -n "$REF" ]; then
+              refargs+=(-e "$REF")
+              echo "Memakai Referer: $REF"
+            fi
+            code=$(curl -L -sS -A "$UA" "${refargs[@]}" -c "$JAR" -b "$JAR" \
+              -D "$HDR" -o "$OUT" -w "%{http_code}" "$MODEL_URL" || true)
+          fi
+
+          if [ ! -f "$OUT" ]; then
+            echo "::error::Unduhan tidak menghasilkan file (HTTP $code)."; exit 1
+          fi
+          size=$(stat -c %s "$OUT")
+          echo "HTTP $code, $size byte"
+
+          if [ "$code" != "200" ]; then
+            echo "--- Header respons ---"; cat "$HDR" 2>/dev/null || true
+            echo "--- Isi respons (maks 600 byte) ---"
+            head -c 600 "$OUT" | tr -c '[:print:]\n' '.' || true; echo
+            echo "::error::Unduh gagal (HTTP $code). Lihat header dan isi respons di atas."; exit 1
+          fi
+
+          # ---------- Cek ukuran (batas Git 100 MB -> alihkan ke Release jika >95 MB) ----------
+          if [ "$size" -gt 95000000 ]; then
+            echo "::notice::File $size byte (>95 MB), dialihkan ke GitHub Release."
+            echo "IS_LARGE=true" >> "$GITHUB_ENV"
+          else
+            echo "IS_LARGE=false" >> "$GITHUB_ENV"
+            if [ "$size" -gt 50000000 ]; then
+              echo "::warning::File $size byte, di atas 50 MB. GitHub menyarankan ukuran di bawah itu."
+            fi
+          fi
+
+          # ---------- Deteksi jenis dari isi ----------
+          TYPE=$(detect_type "$OUT")
+          if [ "$TYPE" = "unknown" ] && is_html "$OUT"; then
+            echo "::error::Hasil unduhan berupa halaman HTML, bukan file model."; exit 1
+          fi
+
+          # ---------- Tentukan nama dasar ----------
+          # Prioritas: nama dari server (Content-Disposition), lalu nama di URL.
+          SRV_NAME=$(grep -i '^content-disposition:' "$HDR" | tail -n1 \
+            | sed -nE 's/.*filename[*]?=["]?([^";]+).*/\1/p' \
+            | sed -E "s/^[Uu][Tt][Ff]-8''//" || true)
+          URL_NAME=$(printf '%s' "$MODEL_URL" | sed -E 's/[?#].*$//; s#.*/##' || true)
+          SRC_NAME="${SRV_NAME:-$URL_NAME}"
+
+          if [ -n "${NAME_INPUT:-}" ]; then
+            BASE=$(printf '%s' "$NAME_INPUT" | sed -E 's/\.[A-Za-z0-9]{1,5}$//')
+            IN_EXT=$(printf '%s' "$NAME_INPUT" | sed -nE 's/.*\.([A-Za-z0-9]{1,5})$/\1/p' | tr 'A-Z' 'a-z')
+          else
+            BASE=$(printf '%s' "$SRC_NAME" | sed -E 's/\.[A-Za-z0-9]{1,5}$//')
+            IN_EXT=""
+          fi
+          BASE=$(printf '%s' "$BASE" | tr -c 'A-Za-z0-9._-' '_' | sed -E 's/^\.+//' | cut -c1-60)
+          [ -z "$BASE" ] && BASE="model"
+
+          # ---------- Tentukan ekstensi ----------
+          case "$TYPE" in
+            zip|rar|7z|pmx|fbx) EXT="$TYPE" ;;
+            *)
+              SRC_EXT=$(printf '%s' "$SRC_NAME" | sed -nE 's/.*\.([A-Za-z0-9]{1,5})$/\1/p' | tr 'A-Z' 'a-z')
+              case "$SRC_EXT" in
+                zip|rar|7z|pmx|fbx) EXT="$SRC_EXT" ;;
+                *) echo "::error::Jenis file tidak dikenali (bukan ZIP, RAR, 7Z, PMX, atau FBX)."; exit 1 ;;
+              esac
+              ;;
+          esac
+
+          FINAL="$BASE.$EXT"
+          if [ -n "$IN_EXT" ] && [ "$IN_EXT" != "$EXT" ]; then
+            echo "::warning::Ekstensi di kolom filename (.$IN_EXT) diganti menjadi .$EXT sesuai isi file."
+          fi
+          echo "Jenis terdeteksi: $EXT, nama final: $FINAL"
+
+          # ---------- Periksa isi sesuai jenis ----------
+          case "$EXT" in
+            zip)
+              if ! unzip -tq "$OUT" >/dev/null 2>&1; then
+                echo "::error::Hasil unduhan bukan ZIP yang valid (kemungkinan link kedaluwarsa)."; exit 1
+              fi
+              echo "Isi ZIP:"
+              unzip -l "$OUT" | tail -n +4 | head -n 40
+              if ! unzip -l "$OUT" | grep -qiE '\.(pmx|fbx)$'; then
+                echo "::warning::Tidak ada file .pmx atau .fbx di dalam ZIP."
+              fi
+              ;;
+            rar)
+              if ! command -v unrar >/dev/null 2>&1; then
+                sudo apt-get update -y
+                sudo apt-get install -y unrar
+              fi
+              if ! unrar t -idq "$OUT" 2>/tmp/dl/rar_err.txt; then
+                cat /tmp/dl/rar_err.txt >&2 || true
+                echo "::error::Validasi RAR gagal (cek detail error unrar di atas)."; exit 1
+              fi
+              echo "Isi RAR:"
+              unrar lb "$OUT" | head -n 40
+              if ! unrar lb "$OUT" | grep -qiE '\.(pmx|fbx)$'; then
+                echo "::warning::Tidak ada file .pmx atau .fbx di dalam RAR."
+              fi
+              ;;
+            7z)
+              if ! command -v 7z >/dev/null 2>&1; then
+                sudo apt-get update -y
+                sudo apt-get install -y p7zip-full
+              fi
+              if ! 7z t -bso0 -bsp0 "$OUT" 2>/tmp/dl/7z_err.txt; then
+                cat /tmp/dl/7z_err.txt >&2 || true
+                echo "::error::Validasi 7Z gagal (cek detail error di atas)."; exit 1
+              fi
+              echo "Isi 7Z:"
+              7z l -slt "$OUT" | grep '^Path = ' | head -n 40
+              if ! 7z l -slt "$OUT" | grep -qiE '^Path = .*\.(pmx|fbx)$'; then
+                echo "::warning::Tidak ada file .pmx atau .fbx di dalam 7Z."
+              fi
+              ;;
+          esac
+
+          mv "$OUT" "/tmp/dl/$FINAL"
+          echo "MODEL_FILE=$FINAL" >> "$GITHUB_ENV"
+          echo "MODEL_SIZE=$size" >> "$GITHUB_ENV"
+          echo "MODEL_EXT=$EXT" >> "$GITHUB_ENV"
+
+      - name: Upload ke GitHub Release (jika > 95 MB)
+        if: env.IS_LARGE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="models-large"
+          REPO="${{ github.repository }}"
+
+          if ! gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$REPO" \
+              --title "Large Models (>95MB)" \
+              --notes "Penyimpanan otomatis untuk file model di atas batas 100 MB Git."
+          fi
+
+          gh release upload "$TAG" "/tmp/dl/$MODEL_FILE" --repo "$REPO" --clobber
+          REL_URL="https://github.com/$REPO/releases/download/$TAG/$MODEL_FILE"
+
+          echo "Tersimpan di Release: $MODEL_FILE ($MODEL_SIZE byte, .$MODEL_EXT)" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "Pakai model_url = $REL_URL di workflow MHGU." | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout repo (sparse)
+        if: env.IS_LARGE != 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: |
+            .github
+
+      - name: Pindahkan dan commit ke repo
+        if: env.IS_LARGE != 'true'
+        env:
+          FOLDER_INPUT: ${{ inputs.folder }}
+        run: |
+          set -euo pipefail
+          DEST=$(printf '%s' "${FOLDER_INPUT:-models}" | sed -E 's#^/+##; s#/+$##')
+          case "$DEST" in ""|*..*) DEST="models" ;; esac
+          mkdir -p "$DEST"
+          mv "/tmp/dl/$MODEL_FILE" "$DEST/$MODEL_FILE"
+          echo "Tersimpan: $DEST/$MODEL_FILE ($MODEL_SIZE byte, terdeteksi .$MODEL_EXT)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add --sparse "$DEST/$MODEL_FILE"
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan, file sama dengan yang sudah ada."
+          else
+            git commit -m "Tambah model: $DEST/$MODEL_FILE"
+            git pull --rebase || true
+            git push
+            echo "Selesai. Pakai model_url = $DEST/$MODEL_FILE di workflow MHGU." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
