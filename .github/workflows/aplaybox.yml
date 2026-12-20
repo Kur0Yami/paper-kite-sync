@@ -58,36 +58,54 @@ jobs:
           : > "$JAR"
           : > "$HDR"
 
+          # Catatan: fungsi di bawah sengaja tidak memakai "grep -q" atau "| head"
+          # di dalam pipeline, karena dengan "set -o pipefail" SIGPIPE akan
+          # membuat job gagal secara keliru.
+
           is_html() {
-            head -c 2000 "$1" | grep -aqi '<html\|<!doctype html' || return 1
+            local s
+            s=$(head -c 2000 "$1" | tr -d '\000' | tr '[:upper:]' '[:lower:]')
+            case "$s" in
+              *'<html'*|*'<!doctype html'*) return 0 ;;
+            esac
+            return 1
           }
 
           # ---------- Deteksi jenis file dari isi (magic bytes) ----------
           detect_type() {
-            local f="$1" hex
-            hex=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
-            if [ "$hex" = "504b0304" ]; then echo zip; return; fi
-            if [ "$hex" = "52617221" ]; then echo rar; return; fi
-            if [ "$(head -c 6 "$f" | od -An -tx1 | tr -d ' \n')" = "377abcaf271c" ]; then echo 7z; return; fi
-            if head -c 4 "$f" | grep -aq '^PMX '; then echo pmx; return; fi
-            if head -c 20 "$f" | grep -aq '^Kaydara FBX Binary'; then echo fbx; return; fi
-            if head -c 6 "$f" | grep -aq '^; FBX'; then echo fbx; return; fi
+            local f="$1" hex head4 head20 head6
+            hex=$(head -c 6 "$f" | od -An -tx1 | tr -d ' \n')
+            case "$hex" in
+              504b0304*) echo zip; return ;;
+              52617221*) echo rar; return ;;
+              377abcaf271c) echo 7z; return ;;
+            esac
+            head4=$(head -c 4 "$f" | tr -d '\000')
+            if [ "$head4" = "PMX " ]; then echo pmx; return; fi
+            head20=$(head -c 20 "$f" | tr -d '\000')
+            case "$head20" in
+              "Kaydara FBX Binary"*) echo fbx; return ;;
+            esac
+            head6=$(head -c 6 "$f" | tr -d '\000')
+            case "$head6" in
+              "; FBX"*) echo fbx; return ;;
+            esac
             echo unknown
           }
 
           # ---------- Ambil ID file dari semua format link Google Drive ----------
           gdrive_id() {
             local u="$1" id=""
-            id=$(printf '%s' "$u" | sed -nE 's#.*/file/d/([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+            id=$(printf '%s' "$u" | sed -nE 's#.*/file/d/([A-Za-z0-9_-]+).*#\1#p' | sed -n '1p')
             if [ -z "$id" ]; then
-              id=$(printf '%s' "$u" | sed -nE 's#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | head -n1)
+              id=$(printf '%s' "$u" | sed -nE 's#.*[?&]id=([A-Za-z0-9_-]+).*#\1#p' | sed -n '1p')
             fi
             printf '%s' "$id"
           }
 
           # ---------- Ambil ID folder dari link folder Google Drive ----------
           gdrive_folder_id() {
-            printf '%s' "$1" | sed -nE 's#.*/folders/([A-Za-z0-9_-]+).*#\1#p' | head -n1
+            printf '%s' "$1" | sed -nE 's#.*/folders/([A-Za-z0-9_-]+).*#\1#p' | sed -n '1p'
           }
 
           # ---------- Unduh dari Google Drive dengan cookie sesi ----------
@@ -110,9 +128,9 @@ jobs:
                 echo "000"; return 0
               fi
 
-              action=$(grep -oE 'action="[^"]+"' "$PAGE" | head -n1 | sed -E 's/^action="//; s/"$//; s/&amp;/\&/g' || true)
-              uuid=$(grep -oE 'name="uuid" value="[^"]+"' "$PAGE" | head -n1 | sed -E 's/.*value="//; s/"$//' || true)
-              confirm=$(grep -oE 'name="confirm" value="[^"]+"' "$PAGE" | head -n1 | sed -E 's/.*value="//; s/"$//' || true)
+              action=$(grep -oE 'action="[^"]+"' "$PAGE" | sed -n '1p' | sed -E 's/^action="//; s/"$//; s/&amp;/\&/g' || true)
+              uuid=$(grep -oE 'name="uuid" value="[^"]+"' "$PAGE" | sed -n '1p' | sed -E 's/.*value="//; s/"$//' || true)
+              confirm=$(grep -oE 'name="confirm" value="[^"]+"' "$PAGE" | sed -n '1p' | sed -E 's/.*value="//; s/"$//' || true)
               [ -z "${confirm:-}" ] && confirm="t"
               [ -z "${action:-}" ] && action="https://drive.usercontent.google.com/download"
 
@@ -218,7 +236,7 @@ jobs:
 
           # ---------- Tentukan nama dasar ----------
           # Prioritas: nama dari server (Content-Disposition), lalu nama di URL.
-          SRV_NAME=$(grep -i '^content-disposition:' "$HDR" | tail -n1 \
+          SRV_NAME=$(grep -i '^content-disposition:' "$HDR" | sed -n '$p' \
             | sed -nE 's/.*filename[*]?=["]?([^";]+).*/\1/p' \
             | sed -E "s/^[Uu][Tt][Ff]-8''//" || true)
           URL_NAME=$(printf '%s' "$MODEL_URL" | sed -E 's/[?#].*$//; s#.*/##' || true)
@@ -253,15 +271,17 @@ jobs:
           echo "Jenis terdeteksi: $EXT, nama final: $FINAL"
 
           # ---------- Periksa isi sesuai jenis ----------
+          # Daftar isi disimpan ke variabel dulu, lalu diproses tanpa pipa yang bisa SIGPIPE.
           case "$EXT" in
             zip)
               if ! unzip -tq "$OUT" >/dev/null 2>&1; then
                 echo "::error::Hasil unduhan bukan ZIP yang valid (kemungkinan link kedaluwarsa)."; exit 1
               fi
+              ZIP_LIST=$(unzip -l "$OUT")
               echo "Isi ZIP:"
-              unzip -l "$OUT" | tail -n +4 | head -n 40
-              if ! unzip -l "$OUT" | grep -qiE '\.(pmx|fbx)$'; then
-                echo "::warning::Tidak ada file .pmx atau .fbx di dalam ZIP."
+              printf '%s\n' "$ZIP_LIST" | sed -n '4,43p'
+              if ! grep -qiE '\.(pmx|fbx|uemodel)$' <<< "$ZIP_LIST"; then
+                echo "::warning::Tidak ada file .pmx, .fbx, atau .uemodel di dalam ZIP."
               fi
               ;;
             rar)
@@ -273,10 +293,11 @@ jobs:
                 cat /tmp/dl/rar_err.txt >&2 || true
                 echo "::error::Validasi RAR gagal (cek detail error unrar di atas)."; exit 1
               fi
+              RAR_LIST=$(unrar lb "$OUT")
               echo "Isi RAR:"
-              unrar lb "$OUT" | head -n 40
-              if ! unrar lb "$OUT" | grep -qiE '\.(pmx|fbx)$'; then
-                echo "::warning::Tidak ada file .pmx atau .fbx di dalam RAR."
+              printf '%s\n' "$RAR_LIST" | sed -n '1,40p'
+              if ! grep -qiE '\.(pmx|fbx|uemodel)$' <<< "$RAR_LIST"; then
+                echo "::warning::Tidak ada file .pmx, .fbx, atau .uemodel di dalam RAR."
               fi
               ;;
             7z)
@@ -288,10 +309,11 @@ jobs:
                 cat /tmp/dl/7z_err.txt >&2 || true
                 echo "::error::Validasi 7Z gagal (cek detail error di atas)."; exit 1
               fi
+              SZ_LIST=$(7z l -slt "$OUT")
               echo "Isi 7Z:"
-              7z l -slt "$OUT" | grep '^Path = ' | head -n 40
-              if ! 7z l -slt "$OUT" | grep -qiE '^Path = .*\.(pmx|fbx)$'; then
-                echo "::warning::Tidak ada file .pmx atau .fbx di dalam 7Z."
+              printf '%s\n' "$SZ_LIST" | grep '^Path = ' | sed -n '1,41p'
+              if ! grep -qiE '^Path = .*\.(pmx|fbx|uemodel)$' <<< "$SZ_LIST"; then
+                echo "::warning::Tidak ada file .pmx, .fbx, atau .uemodel di dalam 7Z."
               fi
               ;;
           esac
