@@ -1,13 +1,50 @@
 [
-  { "label": "Arknights: Endfield", "slug": "arknights-endfield" },
-  { "label": "Wuthering Waves", "slug": "wuthering-waves" },
-  { "label": "Zenless Zone Zero", "slug": "zenless-zone-zero" },
-  { "label": "Genshin Impact", "slug": "genshin-impact" },
-  { "label": "Honkai: Star Rail", "slug": "honkai-star-rail" },
-  { "label": "Honkai Impact 3rd", "slug": "honkai-impact-3rd" },
-  { "label": "Arknights", "slug": "arknights" },
-  { "label": "Blue Archive", "slug": "blue-archive" },
-  { "label": "Girls' Frontline 2", "slug": "girls-frontline-2" },
-  { "label": "Nikke", "slug": "nikke" },
-  { "label": "Punishing: Gray Raven", "slug": "punishing-gray-raven" }
+  {
+    "label": "Arknights: Endfield",
+    "slug": "arknights-endfield"
+  },
+  {
+    "label": "Wuthering Waves",
+    "slug": "wuthering-waves"
+  },
+  {
+    "label": "Zenless Zone Zero",
+    "slug": "zenless-zone-zero"
+  },
+  {
+    "label": "Genshin Impact",
+    "slug": "genshin-impact"
+  },
+  {
+    "label": "Honkai: Star Rail",
+    "slug": "honkai-star-rail"
+  },
+  {
+    "label": "Honkai Impact 3rd",
+    "slug": "honkai-impact-3rd"
+  },
+  {
+    "label": "Arknights",
+    "slug": "arknights"
+  },
+  {
+    "label": "Blue Archive",
+    "slug": "blue-archive"
+  },
+  {
+    "label": "Girls' Frontline 2",
+    "slug": "girls-frontline-2"
+  },
+  {
+    "label": "Nikke",
+    "slug": "nikke"
+  },
+  {
+    "label": "Punishing: Gray Raven",
+    "slug": "punishing-gray-raven"
+  },
+  {
+    "label": "Azur promillia",
+    "slug": "azur-promillia"
+  }
 ]
