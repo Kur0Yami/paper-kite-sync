@@ -1,0 +1,141 @@
+name: Convert WuWa UEFormat to PMX
+
+on:
+  workflow_dispatch:
+    inputs:
+      archive_path:
+        description: "Path arsip .7z/.zip di repo (relatif dari root)"
+        required: true
+        default: "models/wuthering-waves/Cairn_-_Default.7z"
+        type: string
+      output_dir:
+        description: "Folder output PMX di repo"
+        required: true
+        default: "pmx/wuthering waves"
+        type: string
+      scale_mode:
+        description: "Mode skala uemodel2pmx"
+        required: true
+        default: "fixed"
+        type: choice
+        options:
+          - fixed
+          - mmd
+      pack_zip:
+        description: "Kemaskan hasil ke satu .zip di output_dir (hemat commit)"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          if ! command -v 7z >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq p7zip-full
+          fi
+          pip install --quiet zstandard
+
+      - name: Clone SaraKale/Model-To-PMX
+        run: |
+          git clone --depth 1 https://github.com/SaraKale/Model-To-PMX.git /tmp/Model-To-PMX
+
+      - name: Extract and convert .uemodel to PMX
+        env:
+          ARCHIVE_PATH: ${{ inputs.archive_path }}
+          OUTPUT_DIR: ${{ inputs.output_dir }}
+          SCALE_MODE: ${{ inputs.scale_mode }}
+          PACK_ZIP: ${{ inputs.pack_zip }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "$ARCHIVE_PATH" ]; then
+            echo "::error::Arsip tidak ditemukan: $ARCHIVE_PATH"
+            exit 1
+          fi
+
+          BASE_NAME="$(basename "$ARCHIVE_PATH")"
+          export MODEL_NAME="${BASE_NAME%.*}"
+          SRC_DIR="/tmp/ue_src"
+          OUT_TMP="/tmp/pmx_out/${MODEL_NAME}"
+          rm -rf "$SRC_DIR" "$OUT_TMP"
+          mkdir -p "$SRC_DIR" "$OUT_TMP" "$OUTPUT_DIR"
+
+          echo "Extracting $ARCHIVE_PATH..."
+          7z x -y -o"$SRC_DIR" "$ARCHIVE_PATH" >/dev/null
+
+          mapfile -t UEMODELS < <(find "$SRC_DIR" -type f -name "*.uemodel" | sort)
+          if [ "${#UEMODELS[@]}" -eq 0 ]; then
+            echo "::error::Tidak ada file .uemodel di dalam $ARCHIVE_PATH"
+            exit 1
+          fi
+
+          for UM in "${UEMODELS[@]}"; do
+            PART_FILE="$(basename "$UM")"
+            PART_NAME="${PART_FILE%.uemodel}"
+            echo "Converting $PART_FILE..."
+            python3 /tmp/Model-To-PMX/convert/uemodel2pmx.py \
+              "$UM" \
+              -o "$OUT_TMP/${PART_NAME}/model.pmx" \
+              --scale "$SCALE_MODE" \
+              --no-add-uv
+          done
+
+          TEX_DIR="$(find "$SRC_DIR" -type d -name "Textures" | head -n 1 || true)"
+          MAT_DIR="$(find "$SRC_DIR" -type d -name "Materials" | head -n 1 || true)"
+          [ -n "$TEX_DIR" ] && cp -r "$TEX_DIR" "$OUT_TMP/Textures"
+          [ -n "$MAT_DIR" ] && cp -r "$MAT_DIR" "$OUT_TMP/Materials"
+
+          if [ "$PACK_ZIP" = "true" ]; then
+            DEST_ZIP="$OUTPUT_DIR/${MODEL_NAME}.zip"
+            rm -f "$DEST_ZIP"
+            python3 -c 'import os, zipfile; from pathlib import Path; out_tmp = Path("/tmp/pmx_out") / os.environ["MODEL_NAME"]; dest = Path(os.environ["OUTPUT_DIR"]) / (os.environ["MODEL_NAME"] + ".zip"); zf = zipfile.ZipFile(dest, "w", zipfile.ZIP_DEFLATED); [zf.write(p, arcname=p.relative_to(out_tmp)) for p in sorted(out_tmp.rglob("*")) if p.is_file()]; zf.close(); print(f"Created {dest} ({dest.stat().st_size/1024/1024:.2f} MB)")'
+          else
+            DEST_DIR="$OUTPUT_DIR/${MODEL_NAME}"
+            rm -rf "$DEST_DIR"
+            mkdir -p "$DEST_DIR"
+            cp -r "$OUT_TMP"/* "$DEST_DIR/"
+            echo "Saved folder to $DEST_DIR"
+          fi
+
+          echo "model_name=${MODEL_NAME}" >> "$GITHUB_OUTPUT"
+        id: meta
+
+      - name: Upload PMX Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.model_name }}-pmx
+          path: |
+            ${{ inputs.output_dir }}/${{ steps.meta.outputs.model_name }}.zip
+            ${{ inputs.output_dir }}/${{ steps.meta.outputs.model_name }}/**
+          if-no-files-found: error
+
+      - name: Commit and push result to repository
+        env:
+          OUTPUT_DIR: ${{ inputs.output_dir }}
+          MODEL_NAME: ${{ steps.meta.outputs.model_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$OUTPUT_DIR"
+          if git diff --cached --quiet; then
+            echo "Tidak ada perubahan baru untuk di-commit."
+            exit 0
+          fi
+          git commit -m "chore(pmx): convert ${MODEL_NAME} from UEFormat"
+          git pull --rebase origin "${{ github.ref_name }}"
+          git push origin "${{ github.ref_name }}"
