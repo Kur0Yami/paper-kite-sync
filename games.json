@@ -62,5 +62,9 @@
   {
     "label": "DNA",
     "slug": "dna"
+  },
+  {
+    "label": "RANDOM",
+    "slug": "random"
   }
 ]
