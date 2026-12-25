@@ -66,5 +66,9 @@
   {
     "label": "RANDOM",
     "slug": "random"
+  },
+  {
+    "label": "Snow break",
+    "slug": "snow-break"
   }
 ]
