@@ -70,5 +70,9 @@
   {
     "label": "Snow break",
     "slug": "snow-break"
+  },
+  {
+    "label": "Template",
+    "slug": "template"
   }
 ]
