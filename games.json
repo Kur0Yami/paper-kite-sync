@@ -74,5 +74,9 @@
   {
     "label": "Template",
     "slug": "template"
+  },
+  {
+    "label": "ENDFIELD MOD",
+    "slug": "endfield-mod"
   }
 ]
