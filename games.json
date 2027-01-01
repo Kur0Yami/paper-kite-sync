@@ -78,5 +78,9 @@
   {
     "label": "ENDFIELD MOD",
     "slug": "endfield-mod"
+  },
+  {
+    "label": "NTE MOD",
+    "slug": "nte-mod"
   }
 ]
