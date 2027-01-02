@@ -82,5 +82,9 @@
   {
     "label": "NTE MOD",
     "slug": "nte-mod"
+  },
+  {
+    "label": "Donor",
+    "slug": "donor"
   }
 ]
